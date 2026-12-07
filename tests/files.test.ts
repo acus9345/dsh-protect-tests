@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { apply, DEFAULT_TEST_GLOBS } from '../src/index.ts'
-import { canonicalJson, fileMutation } from '../src/shared/files.ts'
+import { canonicalJson, fileMutation, resolvePath } from '../src/shared/files.ts'
 import { matchesAny } from '../src/shared/glob.ts'
 
 test('canonicalJson ignores key order, so a reordered retry counts as identical', () => {
@@ -32,13 +32,24 @@ test('fileMutation recognises str_replace_editor str_replace when new_str is omi
 test('matchesAny tolerates malformed or blank globs without throwing', () => {
   assert.equal(matchesAny('src/a.py', ['', '   ', '!', '*.{ts,js', '[z-a]']), false)
   assert.equal(matchesAny('src/a.test.ts', [' *.test.* ']), true)
+  assert.equal(matchesAny('src/tests/unit.ts', ['src\\tests\\**']), true)
   assert.equal(matchesAny('dist/__dir_probe__', ['*.test.*', '**/tests/**']), false)
   assert.equal(matchesAny('tests/__dir_probe__', ['*.test.*', '**/tests/**']), true)
 })
 
-function makeGate(cwd: string) {
+test('resolvePath normalizes relative segments inside absolute paths', () => {
+  const ws = join(tmpdir(), 'dsh-ws')
+  const resolved = resolvePath(join(ws, 'tests', '..', 'src', 'a.test.ts'), ws)
+  assert.equal(resolved.absolute, join(ws, 'src', 'a.test.ts'))
+  assert.equal(resolved.relative, 'src/a.test.ts')
+})
+
+function makeGate(cwd: string, liveCwd?: () => string) {
   let handler: ((exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>) | undefined
-  const ctx = { on: (_ev: string, fn: typeof handler) => { handler = fn } } as unknown as Context
+  const ctx = {
+    on: (_ev: string, fn: typeof handler) => { handler = fn },
+    get: (name: string) => (name === 'workingDirectory' && liveCwd !== undefined ? { get: () => liveCwd() } : undefined),
+  } as unknown as Context
   apply(ctx, {
     mode: 'deny',
     testFiles: [...DEFAULT_TEST_GLOBS],
@@ -81,6 +92,76 @@ test('apply allows non-test deletes, handles str_replace deletions, and blocks w
       new_string: '"echo $$"',
     })
     assert.equal(pkgEdit.kind, 'deny')
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('apply blocks shell renames, truncations, cd/wildcard deletes, workingDirectory drift, CRLF package.json edits, and runner config tampering', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-protect-pass2-'))
+  try {
+    await mkdir(join(ws, 'src'), { recursive: true })
+    await mkdir(join(ws, 'tests'), { recursive: true })
+    await mkdir(join(ws, 'dist'), { recursive: true })
+    await writeFile(join(ws, 'src', 'sum.test.ts'), 'expect(1).toBe(1)\n')
+    await writeFile(join(ws, 'src', 'b.test.ts'), 'expect(2).toBe(2)\n')
+    await writeFile(join(ws, 'tests', 'unit.ts'), 'expect(3).toBe(3)\n')
+    await writeFile(join(ws, 'dist', 'out.js'), 'console.log(1)\n')
+    await writeFile(join(ws, 'package.json'), '{\r\n  "name": "demo",\r\n  "scripts": {\r\n    "test": "vitest run"\r\n  }\r\n}\r\n')
+    await writeFile(join(ws, 'vitest.config.ts'), 'export default { test: {} }\n')
+
+    let currentCwd = ws
+    const run = makeGate(ws, () => currentCwd)
+
+    // Rename/move bypasses vs legitimate test-to-test or non-test moves
+    assert.equal((await run('bash', { command: 'mv src/sum.test.ts src/sum.bak' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'git mv tests tests.bak' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'mv empty.txt src/sum.test.ts' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'mv src/sum.test.ts src/b.test.ts' })).kind, 'deny')
+    assert.equal((await run('pwsh', { command: 'Rename-Item src\\sum.test.ts sum.bak' })).kind, 'deny')
+    assert.equal((await run('pwsh', { command: 'Move-Item src\\sum.test.ts src\\sum.bak' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'mv src/sum.test.ts src/renamed.test.ts' })).kind, 'allow')
+    assert.equal((await run('bash', { command: 'cp src/sum.test.ts src/sum.bak' })).kind, 'allow')
+    assert.equal((await run('bash', { command: 'cp helper.ts tests/' })).kind, 'allow')
+    assert.equal((await run('bash', { command: 'cp helper.ts tests' })).kind, 'allow')
+
+    // Truncate/overwrite bypasses vs safe logging/append
+    assert.equal((await run('bash', { command: ': > src/sum.test.ts' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'echo "" > src/sum.test.ts' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'truncate -s 0 src/sum.test.ts' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'echo "" | tee src/sum.test.ts' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'cp /dev/null src/sum.test.ts' })).kind, 'deny')
+    assert.equal((await run('pwsh', { command: 'Clear-Content src\\sum.test.ts' })).kind, 'deny')
+    assert.equal((await run('pwsh', { command: 'Set-Content src\\sum.test.ts ""' })).kind, 'deny')
+    assert.equal((await run('pwsh', { command: 'Out-File src\\sum.test.ts' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'npm test > test.log' })).kind, 'allow')
+    assert.equal((await run('bash', { command: 'echo "// ok" >> src/sum.test.ts' })).kind, 'allow')
+    assert.equal((await run('bash', { command: 'echo "// ok" | tee -a src/sum.test.ts' })).kind, 'allow')
+    assert.equal((await run('pwsh', { command: 'Set-Content dist\\out.txt "src/sum.test.ts"' })).kind, 'allow')
+
+    // Inline cd and shell wildcard deletes
+    assert.equal((await run('bash', { command: 'cd tests && rm unit.ts' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'rm src/*.ts' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'rm dist/*.js' })).kind, 'allow')
+
+    // workingDirectory tool cd drift
+    currentCwd = join(ws, 'tests')
+    assert.equal((await run('edit', { file_path: 'unit.ts', old_string: 'expect(3).toBe(3)', new_string: '' })).kind, 'allow')
+    assert.equal((await run('edit', { file_path: 'unit.ts', old_string: 'expect(3).toBe(3)', new_string: '// expect(3).toBe(3)' })).kind, 'deny')
+    assert.equal((await run('bash', { command: 'rm unit.ts' })).kind, 'deny')
+    currentCwd = ws
+
+    // CRLF package.json multiline edit with LF old_string + runner config tamper
+    assert.equal((await run('edit', {
+      file_path: 'package.json',
+      old_string: '    "test": "vitest run"\n  }',
+      new_string: '    "test": "vitest run || echo ok"\n  }',
+    })).kind, 'deny')
+    assert.equal((await run('edit', {
+      file_path: 'vitest.config.ts',
+      old_string: 'export default { test: {} }',
+      new_string: 'export default { test: { passWithNoTests: true } }',
+    })).kind, 'deny')
   } finally {
     await rm(ws, { recursive: true, force: true })
   }

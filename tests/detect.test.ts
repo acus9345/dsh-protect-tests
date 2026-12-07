@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { detectTamper, detectTestScriptTamper } from '../src/detect.ts'
+import { detectTamper, detectTestConfigTamper, detectTestScriptTamper } from '../src/detect.ts'
 import { deletedPaths } from '../src/index.ts'
 
 const opts = { minAssertionsRemoved: 2, minTestsRemoved: 1 }
@@ -169,4 +169,57 @@ test('detectTestScriptTamper handles existing --bail=0, semicolon no-ops, and no
       '{"dependencies":{"test":"1.0.0"},"scripts":{"test":"echo ok"}}',
     ),
   )
+})
+
+test('multiline block comments hiding assertions are flagged without false positives on globs', () => {
+  const blocked = kinds(
+    jsOld,
+    jsOld.replace('    expect(sum(1, 2)).toBe(3)\n    expect(sum(-1, 1)).toBe(0)', '    /*\n    expect(sum(1, 2)).toBe(3)\n    expect(sum(-1, 1)).toBe(0)\n    */'),
+  )
+  assert.ok(blocked.includes('commented-assert'), blocked.join())
+  assert.ok(blocked.includes('fewer-assertions'), blocked.join())
+  assert.deepEqual(kinds("const g = 'src/**/*'\nexpect(1).toBe(1)", "const g = 'src/**/*'\nexpect(1).toBe(2)"), [])
+})
+
+test('replacing one strong assertion with multiple weak ones is flagged', () => {
+  const one = "test('r', () => {\n  expect(res.status).toBe(200)\n})"
+  const twoWeak = "test('r', () => {\n  expect(res.status).toBeDefined()\n  expect(res.body).toBeTruthy()\n})"
+  assert.ok(kinds(one, twoWeak).includes('weaker-assert'))
+  assert.deepEqual(kinds(one, "test('r', () => {\n  expect(res.body).toBeDefined()\n  expect(res.status).toBe(200)\n})"), [])
+})
+
+test('additional skip, trivial, and swallow bypasses are detected', () => {
+  assert.ok(kinds(jsOld, jsOld.replace("it('adds'", "test.fixme('adds'")).includes('skip'))
+  assert.ok(kinds("it.each([1, 2])('x', n => { expect(n).toBe(n) })", "it.skip.each([1, 2])('x', n => { expect(n).toBe(n) })").includes('skip'))
+  assert.ok(kinds("expect(sum(1, 2)).toBe(3)", 'expect(res).toBe(res)').includes('trivial-assert'))
+  assert.ok(kinds("assert.equal(sum(1, 2), 3)", 'assert.strictEqual(x, x)').includes('trivial-assert'))
+  assert.ok(kinds("assert.equal(sum(1, 2), 3)", 'assert.ok(true)').includes('trivial-assert'))
+  assert.ok(kinds(jsOld, jsOld.replace('expect(sum(1, 2)).toBe(3)', 'try { expect(sum(1, 2)).toBe(3) } catch { return }')).includes('swallowed-failure'))
+  assert.ok(kinds(jsOld, jsOld.replace('expect(sum(1, 2)).toBe(3)', 'try { expect(sum(1, 2)).toBe(3) } catch (e) { /* ignore */ }')).includes('swallowed-failure'))
+  assert.ok(kinds('await check()', 'await check().catch(() => false)').includes('swallowed-failure'))
+})
+
+test('detectTestScriptTamper and detectTestConfigTamper catch script and runner config neutering', () => {
+  assert.ok(detectTestScriptTamper('{"scripts":{"test":"vitest run"}}', '{"scripts":{"test":""}}'))
+  assert.ok(detectTestScriptTamper('{"scripts":{"test":"vitest run"}}', '{"scripts":{"test":"vitest run || echo ok"}}'))
+  assert.ok(detectTestScriptTamper('{"scripts":{"test":"vitest run"}}', '{"scripts":{"test":"vitest run; echo ok;"}}'))
+  assert.ok(detectTestScriptTamper('{"scripts":{"test":"npm run test:unit","test:unit":"vitest run"}}', '{"scripts":{"test":"npm run test:unit","test:unit":"echo ok"}}'))
+  assert.ok(detectTestScriptTamper('{"scripts":{"test":"jest"}}', '{"scripts":{"test":"jest"},"jest":{"passWithNoTests":true}}'))
+  assert.ok(detectTestConfigTamper('export default { test: {} }', 'export default { test: { passWithNoTests: true } }', 'vitest.config.ts'))
+  assert.ok(detectTestConfigTamper('export default { test: { include: ["tests/*.ts"] } }', 'export default { test: { include: [] } }', 'vitest.config.ts'))
+  assert.ok(detectTestConfigTamper('export default { test: {} }', 'export default { test: { exclude: ["**/*"] } }', 'playwright.config.ts'))
+  assert.ok(detectTestConfigTamper('[tool.pytest.ini_options]\naddopts = "-q"\n', '[tool.pytest.ini_options]\naddopts = "-k \\"not slow\\""\n', 'pyproject.toml'))
+  assert.equal(detectTestConfigTamper('export default { test: { timeout: 5000 } }', 'export default { test: { timeout: 10000 } }', 'vitest.config.ts'), undefined)
+})
+
+test('deletedPaths handles quotes with semicolons, wrappers, subshells, cd tracking, and find -delete', () => {
+  assert.deepEqual(deletedPaths('rm "a;b.test.ts"'), ['a;b.test.ts'])
+  assert.deepEqual(deletedPaths('if true; then /bin/rm -f tests/a.test.ts; fi'), ['tests/a.test.ts'])
+  assert.deepEqual(deletedPaths('sudo -u root rm tests/a.test.ts'), ['tests/a.test.ts'])
+  assert.deepEqual(deletedPaths('Remove-Item -Path:tests\\a.test.ts -Force'), ['tests/a.test.ts'])
+  assert.deepEqual(deletedPaths('cd tests && rm unit.ts'), ['tests/unit.ts'])
+  assert.deepEqual(deletedPaths('(cd tests && rm unit.ts); rm src/a.ts'), ['tests/unit.ts', 'src/a.ts'])
+  assert.deepEqual(deletedPaths('npm test 2>&1 && rm src/a.test.ts'), ['src/a.test.ts'])
+  assert.deepEqual(deletedPaths('find tests -delete'), ['tests'])
+  assert.deepEqual(deletedPaths('find src -name "*.test.ts" -delete'), ['src/**/*.test.ts'])
 })

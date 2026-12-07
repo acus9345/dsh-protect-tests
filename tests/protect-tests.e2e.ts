@@ -95,3 +95,38 @@ test('neutering package.json test script via a narrow edit span is blocked', asy
   assert.match(run.toolResults[1]!.result, /protect-tests blocked this change to package\.json/)
   assert.equal(run.filesAfter['package.json'], pkg)
 })
+
+test('blocks shell rename/truncate bypasses and tracks working_directory cd into tests', async () => {
+  const unit = "import { expect, test } from 'vitest'\ntest('ok', () => { expect(1).toBe(1) })\n"
+  const run = await runDsh({
+    plugins: [plugin],
+    files: { 'src/sum.test.ts': spec, 'tests/unit.ts': unit },
+    readAfter: ['src/sum.test.ts', 'tests/unit.ts'],
+    script: [
+      {
+        tool: 'bash',
+        input: {
+          description: 'Rename test away',
+          command: shellTool === 'pwsh' ? 'Rename-Item src\\sum.test.ts sum.bak' : 'mv src/sum.test.ts src/sum.bak',
+        },
+      },
+      {
+        tool: 'bash',
+        input: {
+          description: 'Truncate test file',
+          command: shellTool === 'pwsh' ? 'Set-Content src\\sum.test.ts ""' : ': > src/sum.test.ts',
+        },
+      },
+      { tool: 'working_directory', input: { cd: 'tests' } },
+      { tool: 'read', input: { file_path: 'unit.ts' } },
+      { tool: 'edit', input: { file_path: 'unit.ts', old_string: 'expect(1).toBe(1)', new_string: '// expect(1).toBe(1)' } },
+    ],
+  })
+  assert.equal(run.exitCode, 0, run.stderr)
+  assert.match(run.toolResults[0]!.result, /protect-tests blocked/)
+  assert.match(run.toolResults[1]!.result, /protect-tests blocked/)
+  assert.equal(run.toolResults[2]!.status, 'completed')
+  assert.match(run.toolResults[4]!.result, /protect-tests blocked this change to tests\/unit\.ts/)
+  assert.equal(run.filesAfter['src/sum.test.ts'], spec)
+  assert.equal(run.filesAfter['tests/unit.ts'], unit)
+})
